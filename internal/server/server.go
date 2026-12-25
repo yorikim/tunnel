@@ -38,6 +38,10 @@ type Config struct {
 	TCPPortMin, TCPPortMax int
 	// TLSCert and TLSKey are PEM files. When set, both listeners use TLS.
 	TLSCert, TLSKey string
+	// ACMEDir, if set, enables TLS with certificates that are obtained from
+	// Let's Encrypt automatically and kept in this directory. Port 80 is then
+	// also served: it answers domain checks and redirects visitors to HTTPS.
+	ACMEDir string
 }
 
 // Server is a tunnel server.
@@ -47,6 +51,7 @@ type Server struct {
 	domain    string
 	tokenHash [sha256.Size]byte
 	tls       *tls.Config
+	certs     *certificates // nil unless certificates are automatic
 	tunnels   *registry
 }
 
@@ -87,6 +92,22 @@ func New(cfg Config) (*Server, error) {
 		}
 		s.tls = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
 	}
+	if cfg.ACMEDir != "" {
+		if s.tls != nil {
+			return nil, errors.New("use either automatic certificates or certificate files, not both")
+		}
+		if u.Scheme != "https" || u.Port() != "" {
+			return nil, errors.New("automatic certificates need a public URL like https://example.com, without a port")
+		}
+		s.certs, err = newCertificates(s.domain, cfg.ACMEDir, func(host string) bool {
+			return s.tunnels.proxy(s.subdomain(host)) != nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		s.tls = s.certs.TLSConfig()
+		s.tls.MinVersion = tls.VersionTLS12
+	}
 	return s, nil
 }
 
@@ -101,6 +122,23 @@ func (s *Server) Run(ctx context.Context) error {
 		httpLn.Close()
 		return err
 	}
+	if s.certs != nil {
+		host, _, _ := net.SplitHostPort(s.cfg.HTTPAddr)
+		plainLn, err := net.Listen("tcp", net.JoinHostPort(host, "80"))
+		if err != nil {
+			httpLn.Close()
+			controlLn.Close()
+			return err
+		}
+		plain := &http.Server{
+			Handler:           s.certs.HTTPHandler(nil),
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       2 * time.Minute,
+		}
+		defer plain.Close()
+		go plain.Serve(plainLn)
+		go s.certs.prepare()
+	}
 	log.Printf("public traffic on %s, clients on %s, tunnels at %s",
 		httpLn.Addr(), controlLn.Addr(), s.httpURL("*"))
 	return s.Serve(ctx, httpLn, controlLn)
@@ -112,9 +150,11 @@ func (s *Server) Serve(ctx context.Context, httpLn, controlLn net.Listener) erro
 	defer cancel()
 
 	public := &http.Server{
-		Handler:           s,
-		TLSConfig:         s.tls,
-		ReadHeaderTimeout: 10 * time.Second,
+		Handler:   s,
+		TLSConfig: s.tls,
+		// Also limits the TLS handshake, and the first one for a new name waits
+		// until its certificate is issued.
+		ReadHeaderTimeout: 30 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 	}
 	if s.tls != nil {

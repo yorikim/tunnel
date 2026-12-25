@@ -39,6 +39,9 @@ type Config struct {
 
 	// OnConnect, if set, is called with the public URL after every connect.
 	OnConnect func(url string)
+	// OnDisconnect, if set, is called when the connection fails or is lost,
+	// with the time left until the next attempt.
+	OnDisconnect func(reason error, retryIn time.Duration)
 }
 
 // refusedError is an answer of the server that a retry would not change.
@@ -62,7 +65,9 @@ func Run(ctx context.Context, cfg Config) error {
 		if connected {
 			backoff = minBackoff
 		}
-		log.Printf("%v; reconnecting in %s", err, backoff)
+		if c.OnDisconnect != nil {
+			c.OnDisconnect(err, backoff)
+		}
 		select {
 		case <-ctx.Done():
 			return nil

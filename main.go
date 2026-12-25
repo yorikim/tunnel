@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/yorikim/tunnel/internal/client"
 	"github.com/yorikim/tunnel/internal/proto"
@@ -67,12 +69,15 @@ func runServer(ctx context.Context, args []string) error {
 	fs.StringVar(&cfg.ControlAddr, "control", ":7000", "`address` for tunnel clients")
 	fs.StringVar(&cfg.TLSCert, "tls-cert", "", "certificate `file`; enables TLS on both addresses")
 	fs.StringVar(&cfg.TLSKey, "tls-key", "", "certificate key `file`")
+	fs.StringVar(&cfg.ACMEDir, "acme-dir", "", "get Let's Encrypt certificates automatically and keep them in this `directory`;\nimplies agreement to the Let's Encrypt terms of service")
 	token := fs.String("token", "", "shared `secret` for clients (default $TUNNEL_TOKEN)")
 	ports := fs.String("tcp-ports", "10000-10100", "public port `range` for TCP tunnels")
+	logs := fs.Bool("log", false, "log tunnels, certificates and errors")
 	rest, err := parseArgs(fs, args)
 	if err != nil {
 		return err
 	}
+	setLogging(*logs)
 	if len(rest) > 0 {
 		return fmt.Errorf("unexpected argument %q", rest[0])
 	}
@@ -95,6 +100,7 @@ func runClient(ctx context.Context, kind string, args []string) error {
 	addr := fs.String("server", "", "control `address` of the server (default $TUNNEL_SERVER or localhost:7000)")
 	token := fs.String("token", "", "shared `secret` of the server (default $TUNNEL_TOKEN)")
 	useTLS := fs.Bool("tls", false, "connect to the server over TLS")
+	logs := fs.Bool("log", false, "log incoming traffic")
 	if kind == proto.HTTP {
 		fs.StringVar(&cfg.Subdomain, "subdomain", "", "wanted `name` (default random)")
 		fs.BoolVar(&cfg.RewriteHost, "rewrite-host", false, "replace the Host header with <target>")
@@ -105,6 +111,7 @@ func runClient(ctx context.Context, kind string, args []string) error {
 	if err != nil {
 		return err
 	}
+	setLogging(*logs)
 	if len(rest) != 1 {
 		return fmt.Errorf("want exactly one target, for example: tunnel %s 3000", kind)
 	}
@@ -124,10 +131,22 @@ func runClient(ctx context.Context, kind string, args []string) error {
 	if *useTLS {
 		cfg.TLS = &tls.Config{}
 	} else if !isLoopback(host) {
-		log.Print("warning: the token and all traffic go to the server unencrypted, use --tls")
+		fmt.Fprintln(os.Stderr, "warning: the token and all traffic go to the server unencrypted, use --tls")
 	}
-	cfg.OnConnect = func(url string) { log.Printf("%s -> %s", url, cfg.Target) }
+	// The state of the tunnel is always shown: without it the address is unknown.
+	cfg.OnConnect = func(url string) { fmt.Printf("%s -> %s\n", url, cfg.Target) }
+	cfg.OnDisconnect = func(reason error, retryIn time.Duration) {
+		fmt.Fprintf(os.Stderr, "%v; reconnecting in %s\n", reason, retryIn)
+	}
 	return client.Run(ctx, cfg)
+}
+
+// setLogging turns the log on or off. It is off by default, because it records
+// who visits the tunnels and what they request.
+func setLogging(on bool) {
+	if !on {
+		log.SetOutput(io.Discard)
+	}
 }
 
 // parseArgs parses flags placed both before and after positional arguments,
